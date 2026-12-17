@@ -473,7 +473,7 @@
       <!-- Top HUD -->
       <div class="top-hud">
         <span id="shotTag" class="hud-pill">● STARLIGHT 3D</span>
-        <span id="hintTag" class="hud-pill hud-hint">拖拽环绕 · 滚轮缩放 · 点击星光脉冲</span>
+        <span id="hintTag" class="hud-pill hud-hint">单指环绕 · 双指缩放 · 点击脉冲</span>
       </div>
 
       <!-- Cinematic Title -->
@@ -763,15 +763,18 @@
       let camTargetY = 0.08;
       let userYawOffset = 0.0;
       let userPitchOffset = 0.0;
-      let userDistOffset = 0.0;
+      let userZoom = 1.0;
       let yawVel = 0.0;
       let pitchVel = 0.0;
 
+      // Multi-touch state (1-finger orbit + 2-finger pinch zoom)
       let isDragging = false;
+      let wasPinching = false;
       let dragStartX = 0;
       let dragStartY = 0;
       let lastPtrX = 0;
       let lastPtrY = 0;
+      let prevPinchDist = 0;
       let hintHidden = false;
 
       let pulseTime = -10.0;
@@ -1542,13 +1545,12 @@
         };
       }
 
-      // ---------- Warm Romantic Christmas Music Box (Web Audio) ----------
-      let audioCtx = null;
+      // ---------- Synthesized Lush Music Box WAV (<audio> for 100% Mobile/iOS/WeChat Reliability) ----------
+      let musicEl = null;
       let audioOn = false;
-      let audioTimer = null;
-      let melodyStep = 0;
+      let lastBeatIdx = -1;
 
-      // "We Wish You a Merry Christmas" + gentle winter celesta chord accompaniment
+      // "We Wish You a Merry Christmas" + dreamy winter celesta interlude
       const SCORE = [
         [67, 1, 60], [72, 1, 60], [72, 0.5, null], [74, 0.5, null], [72, 0.5, null], [71, 0.5, null],
         [69, 1, 57], [69, 1, null], [69, 1, null],
@@ -1557,71 +1559,153 @@
         [76, 1, 60], [76, 0.5, null], [77, 0.5, null], [76, 0.5, null], [74, 0.5, null],
         [72, 1, 53], [69, 1, null], [67, 0.5, null], [67, 0.5, null],
         [69, 1, 55], [74, 1, null], [71, 1, null], [72, 2.5, 60],
-        // Dreamy winter arpeggio interlude
+        // Dreamy winter celesta arpeggio
         [76, 0.75, 57], [79, 0.75, null], [84, 1.5, null],
         [79, 0.75, 53], [76, 0.75, null], [74, 1.5, 55], [72, 2.0, 60]
       ];
+      const BEAT_SEC = 0.35;
+      const noteTimings = [];
 
       function midiFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 
-      function playChime(midi, vol, dur, wave = 'sine') {
-        if (!audioCtx) return;
-        const now = audioCtx.currentTime;
-        const osc = audioCtx.createOscillator();
-        const over = audioCtx.createOscillator();
-        const g = audioCtx.createGain();
-        const g2 = audioCtx.createGain();
-        osc.type = wave;
-        osc.frequency.setValueAtTime(midiFreq(midi), now);
-        over.type = 'sine';
-        over.frequency.setValueAtTime(midiFreq(midi) * 2.0, now);
+      function buildMusicBoxWavElement() {
+        const sampleRate = 22050;
+        let totalBeats = 0;
+        noteTimings.length = 0;
+        for (let i = 0; i < SCORE.length; i++) {
+          noteTimings.push(totalBeats * BEAT_SEC);
+          totalBeats += SCORE[i][1];
+        }
+        const totalSec = totalBeats * BEAT_SEC;
+        const totalSamples = Math.floor(totalSec * sampleRate);
+        const mix = new Float32Array(totalSamples);
 
-        g.gain.setValueAtTime(0.0001, now);
-        g.gain.exponentialRampToValueAtTime(vol, now + 0.022);
-        g.gain.exponentialRampToValueAtTime(0.0004, now + dur);
+        function addTone(startSec, freq, amp, durSec, isBass) {
+          const startIdx = Math.floor(startSec * sampleRate);
+          const len = Math.floor(durSec * sampleRate);
+          const attack = Math.floor(0.014 * sampleRate);
+          const w1 = (2 * Math.PI * freq) / sampleRate;
+          const w2 = w1 * 2.0;
+          const w3 = w1 * 3.0;
+          for (let i = 0; i < len; i++) {
+            const t = i / sampleRate;
+            const env = (i < attack ? i / attack : 1.0) * Math.exp(-t * (isBass ? 1.85 : 3.2));
+            let val;
+            if (isBass) {
+              val = Math.sin(w1 * i) * 0.78 + Math.sin(w2 * i) * 0.22;
+            } else {
+              // Crystalline celesta / music-box tine timbre
+              val = Math.sin(w1 * i) * 0.74 + Math.sin(w2 * i) * 0.20 * Math.exp(-t * 4.0) + Math.sin(w3 * i) * 0.06 * Math.exp(-t * 7.0);
+            }
+            const idx = (startIdx + i) % totalSamples; // Seamless loop wrap
+            mix[idx] += val * amp * env;
+          }
+        }
 
-        g2.gain.setValueAtTime(0.0001, now);
-        g2.gain.exponentialRampToValueAtTime(vol * 0.24, now + 0.015);
-        g2.gain.exponentialRampToValueAtTime(0.0004, now + dur * 0.45);
+        for (let i = 0; i < SCORE.length; i++) {
+          const [note, beats, bass] = SCORE[i];
+          const t0 = noteTimings[i];
+          addTone(t0, midiFreq(note), 0.34, Math.max(1.05, beats * BEAT_SEC * 2.2), false);
+          if (bass !== null) {
+            addTone(t0, midiFreq(bass - 12), 0.20, 2.2, true);
+            addTone(t0, midiFreq(bass + 7), 0.11, 1.6, true);
+          }
+        }
 
-        osc.connect(g);
-        over.connect(g2);
-        g2.connect(g);
-        g.connect(audioCtx.destination);
-        osc.start(now);
-        over.start(now);
-        osc.stop(now + dur + 0.06);
-        over.stop(now + dur * 0.5 + 0.06);
+        // Lush dreamy 3-tap reverb tail (circular wrap so looping is 100% seamless)
+        const wet = new Float32Array(totalSamples);
+        const d1 = Math.floor(0.16 * sampleRate);
+        const d2 = Math.floor(0.29 * sampleRate);
+        const d3 = Math.floor(0.45 * sampleRate);
+        for (let i = 0; i < totalSamples; i++) {
+          const i1 = (i - d1 + totalSamples) % totalSamples;
+          const i2 = (i - d2 + totalSamples) % totalSamples;
+          const i3 = (i - d3 + totalSamples) % totalSamples;
+          wet[i] = mix[i] + mix[i1] * 0.28 + mix[i2] * 0.18 + mix[i3] * 0.11;
+        }
+
+        // Normalize cleanly to prevent clipping while staying loud & clear on phone speakers
+        let peak = 0.001;
+        for (let i = 0; i < totalSamples; i++) {
+          const a = Math.abs(wet[i]);
+          if (a > peak) peak = a;
+        }
+        const gain = 0.86 / peak;
+
+        // Encode standard 16-bit PCM RIFF/WAVE binary
+        const dataBytes = totalSamples * 2;
+        const buffer = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buffer);
+        const writeStr = (off, str) => {
+          for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+
+        let off = 44;
+        for (let i = 0; i < totalSamples; i++) {
+          const s = Math.max(-1, Math.min(1, wet[i] * gain));
+          view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          off += 2;
+        }
+
+        const blob = new Blob([buffer], { type: 'audio/wav' });
+        const el = document.createElement('audio');
+        el.src = URL.createObjectURL(blob);
+        el.loop = true;
+        el.preload = 'auto';
+        el.volume = 0.9;
+        el.setAttribute('playsinline', '');
+        el.setAttribute('webkit-playsinline', '');
+        el.style.display = 'none';
+        document.body.appendChild(el);
+        return el;
       }
 
-      function stepMusic() {
-        if (!audioOn) return;
-        const [note, beats, bass] = SCORE[melodyStep % SCORE.length];
-        const beatMs = 340;
-        playChime(note, 0.075, Math.max(0.8, beats * 0.7), 'sine');
-        if (bass !== null) {
-          playChime(bass - 12, 0.042, 2.2, 'triangle');
-          playChime(bass + 7, 0.024, 1.6, 'sine');
-        }
-        audioPulse = 1.0;
-        melodyStep++;
-        audioTimer = setTimeout(stepMusic, beats * beatMs);
+      // Pre-build the lightweight WAV Blob on startup so play() executes synchronously inside the first tap!
+      try {
+        musicEl = buildMusicBoxWavElement();
+      } catch (e) {
+        musicEl = null;
       }
 
       function setAudio(enable) {
+        if (!musicEl) return;
+        try {
+          if (navigator.audioSession && 'type' in navigator.audioSession) {
+            navigator.audioSession.type = 'playback';
+          }
+        } catch (e) {}
+
         if (enable && !audioOn) {
-          const AC = window.AudioContext || window.webkitAudioContext;
-          if (!AC) return;
-          if (!audioCtx) audioCtx = new AC();
-          if (audioCtx.state === 'suspended') audioCtx.resume();
           audioOn = true;
           audioIcon.textContent = '♫';
           audioLabel.textContent = '播放中';
           audioBtn.classList.add('is-active');
-          stepMusic();
+          const p = musicEl.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {
+              // If browser still requires an extra tap, reset UI cleanly
+              audioOn = false;
+              audioIcon.textContent = '♪';
+              audioLabel.textContent = '配乐';
+              audioBtn.classList.remove('is-active');
+            });
+          }
         } else if (!enable && audioOn) {
           audioOn = false;
-          if (audioTimer) clearTimeout(audioTimer);
+          try { musicEl.pause(); } catch (e) {}
           audioIcon.textContent = '♪';
           audioLabel.textContent = '配乐';
           audioBtn.classList.remove('is-active');
@@ -1756,7 +1840,7 @@
         morphProgress = 0.0;
         userYawOffset = 0;
         userPitchOffset = 0;
-        userDistOffset = 0;
+        userZoom = 1.0;
         formLabel.textContent = '形态: ' + FORM_NAMES[0];
         cinemaOverlay.style.opacity = '0';
       });
@@ -1778,22 +1862,132 @@
         fsLabel.textContent = document.fullscreenElement ? '✕ 退出全屏' : '⛶ 全屏';
       });
 
-      // ---------- Pointer & Wheel Interaction ----------
-      glCanvas.addEventListener('pointerdown', (e) => {
+      // ---------- Native Multi-Touch (1-Finger Orbit + 2-Finger Pinch Zoom) & Desktop Mouse ----------
+      function triggerTapAt(clientX, clientY) {
+        const rect = glCanvas.getBoundingClientRect();
+        const cx = clientX - rect.left;
+        const cy = clientY - rect.top;
+
+        for (let i = photoCards.length - 1; i >= 0; i--) {
+          const sr = photoCards[i].screenRect;
+          if (sr && cx >= sr.x && cx <= sr.x + sr.w && cy >= sr.y && cy <= sr.y + sr.h) {
+            photoPreviewImg.src = photoCards[i].img.src;
+            photoPreviewCap.textContent = photoCards[i].caption;
+            photoModal.classList.add('open');
+            return;
+          }
+        }
+
+        pulseTime = elapsed;
+        pulseStrength = 1.0;
+        screenRipples.push({ x: cx, y: cy, r: 8, life: 1.0 });
+      }
+
+      // Block Safari/WeChat native pinch-page-zoom on the 3D canvas
+      glCanvas.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+      glCanvas.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
+
+      // 1. Mobile Touch Events (Ground-truth e.touches — rock-solid on iPhone/Android/WeChat)
+      glCanvas.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        if (!hintHidden) {
+          hintHidden = true;
+          hintTag.style.opacity = '0';
+        }
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          isDragging = true;
+          wasPinching = false;
+          dragStartX = t.clientX;
+          dragStartY = t.clientY;
+          lastPtrX = t.clientX;
+          lastPtrY = t.clientY;
+          prevPinchDist = 0;
+        } else if (e.touches.length >= 2) {
+          isDragging = false;
+          wasPinching = true;
+          yawVel = 0;
+          pitchVel = 0;
+          const t0 = e.touches[0], t1 = e.touches[1];
+          prevPinchDist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+        }
+      }, { passive: false });
+
+      glCanvas.addEventListener('touchmove', (e) => {
+        e.preventDefault();
+        if (e.touches.length >= 2) {
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const curDist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+          if (prevPinchDist > 8 && curDist > 8) {
+            // Spread fingers apart -> curDist > prevPinchDist -> userZoom decreases -> zoom IN!
+            const ratio = prevPinchDist / curDist;
+            userZoom = Math.max(0.34, Math.min(2.35, userZoom * ratio));
+          }
+          prevPinchDist = curDist;
+          wasPinching = true;
+          isDragging = false;
+          return;
+        }
+        if (e.touches.length === 1 && isDragging) {
+          const t = e.touches[0];
+          const dx = t.clientX - lastPtrX;
+          const dy = t.clientY - lastPtrY;
+          lastPtrX = t.clientX;
+          lastPtrY = t.clientY;
+          userYawOffset += dx * 0.0085;
+          userPitchOffset = Math.max(-0.5, Math.min(0.68, userPitchOffset + dy * 0.0058));
+          yawVel = dx * 0.0042;
+          pitchVel = dy * 0.0022;
+        }
+      }, { passive: false });
+
+      glCanvas.addEventListener('touchend', (e) => {
+        e.preventDefault();
+        if (e.touches.length === 1) {
+          // One finger still down after pinch: smoothly reset anchor without camera jump
+          const t = e.touches[0];
+          lastPtrX = t.clientX;
+          lastPtrY = t.clientY;
+          isDragging = true;
+          prevPinchDist = 0;
+          return;
+        }
+        if (e.touches.length === 0) {
+          isDragging = false;
+          prevPinchDist = 0;
+          if (!wasPinching && e.changedTouches.length > 0) {
+            const t = e.changedTouches[0];
+            if (Math.hypot(t.clientX - dragStartX, t.clientY - dragStartY) < 10) {
+              triggerTapAt(t.clientX, t.clientY);
+            }
+          }
+          wasPinching = false;
+        }
+      }, { passive: false });
+
+      glCanvas.addEventListener('touchcancel', () => {
+        isDragging = false;
+        wasPinching = false;
+        prevPinchDist = 0;
+      });
+
+      // 2. Desktop Mouse Events (non-touch)
+      glCanvas.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
         isDragging = true;
+        wasPinching = false;
         dragStartX = e.clientX;
         dragStartY = e.clientY;
         lastPtrX = e.clientX;
         lastPtrY = e.clientY;
-        glCanvas.setPointerCapture(e.pointerId);
         if (!hintHidden) {
           hintHidden = true;
           hintTag.style.opacity = '0';
         }
       });
 
-      glCanvas.addEventListener('pointermove', (e) => {
-        if (!isDragging) return;
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging || wasPinching) return;
         const dx = e.clientX - lastPtrX;
         const dy = e.clientY - lastPtrY;
         lastPtrX = e.clientX;
@@ -1804,36 +1998,18 @@
         pitchVel = dy * 0.0022;
       });
 
-      function endPointer(e) {
+      window.addEventListener('mouseup', (e) => {
         if (!isDragging) return;
         isDragging = false;
-        const moved = Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY);
-        if (moved < 7) {
-          const rect = glCanvas.getBoundingClientRect();
-          const cx = e.clientX - rect.left;
-          const cy = e.clientY - rect.top;
-
-          // Check if user tapped an optional 3D floating photo card
-          for (let i = photoCards.length - 1; i >= 0; i--) {
-            const sr = photoCards[i].screenRect;
-            if (sr && cx >= sr.x && cx <= sr.x + sr.w && cy >= sr.y && cy <= sr.y + sr.h) {
-              photoPreviewImg.src = photoCards[i].img.src;
-              photoPreviewCap.textContent = photoCards[i].caption;
-              photoModal.classList.add('open');
-              return;
-            }
-          }
-
-          pulseTime = elapsed;
-          pulseStrength = 1.0;
-          screenRipples.push({ x: cx, y: cy, r: 8, life: 1.0 });
+        if (Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY) < 8) {
+          triggerTapAt(e.clientX, e.clientY);
         }
-      }
-      glCanvas.addEventListener('pointerup', endPointer);
-      glCanvas.addEventListener('pointercancel', () => { isDragging = false; });
+      });
+
       glCanvas.addEventListener('wheel', (e) => {
         e.preventDefault();
-        userDistOffset = Math.max(-1.4, Math.min(2.2, userDistOffset + e.deltaY * 0.0022));
+        const factor = Math.exp(e.deltaY * 0.0009);
+        userZoom = Math.max(0.34, Math.min(2.35, userZoom * factor));
       }, { passive: false });
 
       // ---------- 2D Cinema FX Overlay (Shooting Stars, Anamorphic Flare, Optional 3D Photos) ----------
@@ -2205,7 +2381,7 @@
 
         camYaw = autoYaw + userYawOffset;
         camPitch = Math.max(-0.32, Math.min(0.85, autoPitch + userPitchOffset));
-        camDist = Math.max(2.3, Math.min(11.5, autoDist * portraitFactor + userDistOffset));
+        camDist = Math.max(1.6, Math.min(14.5, autoDist * portraitFactor * userZoom));
         camTargetY = autoTargetY;
 
         const eye = [
@@ -2218,6 +2394,18 @@
         const proj = mat4Perspective((42 * Math.PI) / 180, aspect, 0.1, 48.0);
         const view = mat4LookAt(eye, target, [0, 1, 0]);
 
+        // Sync visual shimmer pulse to the current note in the WAV music box loop
+        if (audioOn && musicEl && !musicEl.paused && noteTimings.length > 0) {
+          const ct = musicEl.currentTime;
+          let curIdx = 0;
+          for (let i = noteTimings.length - 1; i >= 0; i--) {
+            if (ct >= noteTimings[i]) { curIdx = i; break; }
+          }
+          if (curIdx !== lastBeatIdx) {
+            lastBeatIdx = curIdx;
+            audioPulse = 1.0;
+          }
+        }
         audioPulse *= 0.91;
         const pulseAge = elapsed - pulseTime;
         if (pulseAge > 0 && pulseAge < 2.6) {
